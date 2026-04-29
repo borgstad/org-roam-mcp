@@ -2,6 +2,7 @@
 
 import sqlite3
 import os
+import subprocess
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple, cast
 from dataclasses import dataclass
@@ -52,15 +53,44 @@ class OrgRoamFile:
 class OrgRoamDatabase:
     """Interface to org-roam SQLite database."""
 
-    def __init__(self, db_path: Optional[str] = None):
+    def __init__(
+        self,
+        db_path: Optional[str] = None,
+        tag_filter: Optional[str] = None,
+    ):
         """Initialize database connection.
 
         Args:
             db_path: Path to org-roam.db file. If None, auto-detect.
+            tag_filter: If set, every node-returning query is restricted to
+                nodes carrying this filetag. Links are restricted to those
+                where both endpoints carry the tag.
         """
         self.db_path = db_path or self._find_database()
+        self.tag_filter = tag_filter
         self.conn: Optional[sqlite3.Connection] = None
         self._connect()
+
+    def _quoted_tag_filter(self) -> Optional[str]:
+        """Return the org-roam-stored representation of `tag_filter` (e.g. '"memento"')."""
+        if not self.tag_filter:
+            return None
+        return f'"{self.tag_filter}"'
+
+    def _tag_exists_clause(self, node_id_expr: str) -> Tuple[str, Tuple[Any, ...]]:
+        """Return (sql_fragment, params) restricting `node_id_expr` to filter-tagged nodes.
+
+        Returns ('', ()) when no filter is configured. The fragment begins with
+        ' AND ' so callers can append it directly to an existing WHERE clause.
+        """
+        qt = self._quoted_tag_filter()
+        if qt is None:
+            return "", ()
+        fragment = (
+            f" AND EXISTS (SELECT 1 FROM tags _tf "
+            f"WHERE _tf.node_id = {node_id_expr} AND _tf.tag = ?)"
+        )
+        return fragment, (qt,)
 
     def _find_database(self) -> str:
         """Auto-detect org-roam database location."""
@@ -129,11 +159,14 @@ class OrgRoamDatabase:
         Returns:
             List of OrgRoamNode objects
         """
-        query = """
-        SELECT id, file, level, pos, todo, priority, scheduled, deadline, 
-               title, properties, olp 
-        FROM nodes
-        ORDER BY title
+        tag_clause, tag_params = self._tag_exists_clause("n.id")
+        where = f" WHERE 1=1{tag_clause}" if tag_clause else ""
+        query = f"""
+        SELECT n.id, n.file, n.level, n.pos, n.todo, n.priority, n.scheduled,
+               n.deadline, n.title, n.properties, n.olp
+        FROM nodes n
+        {where}
+        ORDER BY n.title
         """
 
         if limit:
@@ -142,7 +175,7 @@ class OrgRoamDatabase:
         if not self.conn:
             raise RuntimeError("Database connection not established")
 
-        cursor = self.conn.execute(query)
+        cursor = self.conn.execute(query, tag_params)
         rows = cursor.fetchall()
 
         return [
@@ -174,17 +207,18 @@ class OrgRoamDatabase:
         # Normalize input ID - add quotes if not present, as DB stores quoted IDs
         search_id = node_id if node_id.startswith('"') and node_id.endswith('"') else f'"{node_id}"'
 
-        query = """
-        SELECT id, file, level, pos, todo, priority, scheduled, deadline,
-               title, properties, olp
-        FROM nodes 
-        WHERE id = ?
+        tag_clause, tag_params = self._tag_exists_clause("n.id")
+        query = f"""
+        SELECT n.id, n.file, n.level, n.pos, n.todo, n.priority, n.scheduled,
+               n.deadline, n.title, n.properties, n.olp
+        FROM nodes n
+        WHERE n.id = ?{tag_clause}
         """
 
         if not self.conn:
             raise RuntimeError("Database connection not established")
 
-        cursor = self.conn.execute(query, (search_id,))
+        cursor = self.conn.execute(query, (search_id,) + tag_params)
         row = cursor.fetchone()
 
         if not row:
@@ -214,15 +248,16 @@ class OrgRoamDatabase:
         Returns:
             List of matching OrgRoamNode objects
         """
-        sql_query = """
-        SELECT DISTINCT n.id, n.file, n.level, n.pos, n.todo, n.priority, 
+        tag_clause, tag_params = self._tag_exists_clause("n.id")
+        sql_query = f"""
+        SELECT DISTINCT n.id, n.file, n.level, n.pos, n.todo, n.priority,
                n.scheduled, n.deadline, n.title, n.properties, n.olp
         FROM nodes n
         LEFT JOIN aliases a ON n.id = a.node_id
         LEFT JOIN tags t ON n.id = t.node_id
-        WHERE n.title LIKE ? 
+        WHERE (n.title LIKE ?
            OR a.alias LIKE ?
-           OR t.tag LIKE ?
+           OR t.tag LIKE ?){tag_clause}
         ORDER BY n.title
         """
 
@@ -233,7 +268,8 @@ class OrgRoamDatabase:
             raise RuntimeError("Database connection not established")
 
         search_pattern = f"%{query}%"
-        cursor = self.conn.execute(sql_query, (search_pattern, search_pattern, search_pattern))
+        params = (search_pattern, search_pattern, search_pattern) + tag_params
+        cursor = self.conn.execute(sql_query, params)
         rows = cursor.fetchall()
 
         return [
@@ -265,16 +301,18 @@ class OrgRoamDatabase:
         # Normalize input ID - add quotes if not present, as DB stores quoted IDs
         search_id = node_id if node_id.startswith('"') and node_id.endswith('"') else f'"{node_id}"'
 
-        query = """
-        SELECT pos, source, dest, type, properties
-        FROM links
-        WHERE dest = ?
+        dest_clause, dest_params = self._tag_exists_clause("l.dest")
+        source_clause, source_params = self._tag_exists_clause("l.source")
+        query = f"""
+        SELECT l.pos, l.source, l.dest, l.type, l.properties
+        FROM links l
+        WHERE l.dest = ?{dest_clause}{source_clause}
         """
 
         if not self.conn:
             raise RuntimeError("Database connection not established")
 
-        cursor = self.conn.execute(query, (search_id,))
+        cursor = self.conn.execute(query, (search_id,) + dest_params + source_params)
         rows = cursor.fetchall()
 
         return [
@@ -300,16 +338,18 @@ class OrgRoamDatabase:
         # Normalize input ID - add quotes if not present, as DB stores quoted IDs
         search_id = node_id if node_id.startswith('"') and node_id.endswith('"') else f'"{node_id}"'
 
-        query = """
-        SELECT pos, source, dest, type, properties
-        FROM links
-        WHERE source = ?
+        source_clause, source_params = self._tag_exists_clause("l.source")
+        dest_clause, dest_params = self._tag_exists_clause("l.dest")
+        query = f"""
+        SELECT l.pos, l.source, l.dest, l.type, l.properties
+        FROM links l
+        WHERE l.source = ?{source_clause}{dest_clause}
         """
 
         if not self.conn:
             raise RuntimeError("Database connection not established")
 
-        cursor = self.conn.execute(query, (search_id,))
+        cursor = self.conn.execute(query, (search_id,) + source_params + dest_params)
         rows = cursor.fetchall()
 
         return [
@@ -367,12 +407,25 @@ class OrgRoamDatabase:
         Returns:
             List of OrgRoamFile objects
         """
-        query = "SELECT file, title, hash, atime, mtime FROM files ORDER BY file"
-
         if not self.conn:
             raise RuntimeError("Database connection not established")
 
-        cursor = self.conn.execute(query)
+        qt = self._quoted_tag_filter()
+        if qt is None:
+            query = "SELECT file, title, hash, atime, mtime FROM files ORDER BY file"
+            cursor = self.conn.execute(query)
+        else:
+            query = """
+            SELECT DISTINCT f.file, f.title, f.hash, f.atime, f.mtime
+            FROM files f
+            WHERE EXISTS (
+                SELECT 1 FROM nodes n
+                JOIN tags t ON n.id = t.node_id
+                WHERE n.file = f.file AND t.tag = ?
+            )
+            ORDER BY f.file
+            """
+            cursor = self.conn.execute(query, (qt,))
         rows = cursor.fetchall()
 
         return [
@@ -390,31 +443,72 @@ class OrgRoamDatabase:
         """Get database statistics.
 
         Returns:
-            Dictionary with counts for various entities
+            Dictionary with counts for various entities. When `tag_filter` is
+            set, counts are scoped to the filter-tagged subset.
         """
         stats = {}
 
         if not self.conn:
             raise RuntimeError("Database connection not established")
 
-        # Count nodes
-        cursor = self.conn.execute("SELECT COUNT(*) as count FROM nodes")
+        qt = self._quoted_tag_filter()
+        if qt is None:
+            cursor = self.conn.execute("SELECT COUNT(*) as count FROM nodes")
+            stats["nodes"] = cursor.fetchone()["count"]
+            cursor = self.conn.execute("SELECT COUNT(*) as count FROM files")
+            stats["files"] = cursor.fetchone()["count"]
+            cursor = self.conn.execute("SELECT COUNT(*) as count FROM links")
+            stats["links"] = cursor.fetchone()["count"]
+            cursor = self.conn.execute("SELECT COUNT(DISTINCT tag) as count FROM tags")
+            stats["unique_tags"] = cursor.fetchone()["count"]
+            cursor = self.conn.execute("SELECT COUNT(*) as count FROM aliases")
+            stats["aliases"] = cursor.fetchone()["count"]
+            return stats
+
+        # Filtered counts: only nodes with the filter tag, and links/aliases
+        # belonging to those nodes.
+        cursor = self.conn.execute(
+            "SELECT COUNT(DISTINCT node_id) as count FROM tags WHERE tag = ?", (qt,)
+        )
         stats["nodes"] = cursor.fetchone()["count"]
 
-        # Count files
-        cursor = self.conn.execute("SELECT COUNT(*) as count FROM files")
+        cursor = self.conn.execute(
+            """
+            SELECT COUNT(DISTINCT n.file) as count
+            FROM nodes n JOIN tags t ON n.id = t.node_id
+            WHERE t.tag = ?
+            """,
+            (qt,),
+        )
         stats["files"] = cursor.fetchone()["count"]
 
-        # Count links
-        cursor = self.conn.execute("SELECT COUNT(*) as count FROM links")
+        cursor = self.conn.execute(
+            """
+            SELECT COUNT(*) as count FROM links l
+            WHERE EXISTS (SELECT 1 FROM tags WHERE node_id = l.source AND tag = ?)
+              AND EXISTS (SELECT 1 FROM tags WHERE node_id = l.dest AND tag = ?)
+            """,
+            (qt, qt),
+        )
         stats["links"] = cursor.fetchone()["count"]
 
-        # Count tags
-        cursor = self.conn.execute("SELECT COUNT(DISTINCT tag) as count FROM tags")
+        cursor = self.conn.execute(
+            """
+            SELECT COUNT(DISTINCT t2.tag) as count
+            FROM tags t1 JOIN tags t2 ON t1.node_id = t2.node_id
+            WHERE t1.tag = ?
+            """,
+            (qt,),
+        )
         stats["unique_tags"] = cursor.fetchone()["count"]
 
-        # Count aliases
-        cursor = self.conn.execute("SELECT COUNT(*) as count FROM aliases")
+        cursor = self.conn.execute(
+            """
+            SELECT COUNT(*) as count FROM aliases a
+            WHERE EXISTS (SELECT 1 FROM tags WHERE node_id = a.node_id AND tag = ?)
+            """,
+            (qt,),
+        )
         stats["aliases"] = cursor.fetchone()["count"]
 
         return stats
@@ -429,3 +523,45 @@ class OrgRoamDatabase:
             self.conn.close()
         self._connect()
         logger.info("Database connection refreshed")
+
+    def sync_db(self, timeout: int = 60) -> bool:
+        """Re-index org files into the org-roam SQLite DB via Emacs.
+
+        File-level CRUD bypasses org-roam's own writers, so the sqlite index
+        is stale until `org-roam-db-sync` runs inside Emacs. We invoke it
+        through `emacsclient` (requires a running Emacs server) and then
+        reopen our local connection so subsequent queries see the new rows.
+
+        Returns True when the sync completed; False on any failure
+        (emacsclient missing, no server, timeout, eval error). On failure
+        the local SQLite connection is still refreshed so callers at least
+        see whatever Emacs has already indexed.
+        """
+        try:
+            result = subprocess.run(
+                ["emacsclient", "--eval", "(org-roam-db-sync)"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except FileNotFoundError:
+            logger.warning("emacsclient not found; skipping org-roam-db-sync")
+            self.refresh_connection()
+            return False
+        except subprocess.TimeoutExpired:
+            logger.warning(f"org-roam-db-sync timed out after {timeout}s")
+            self.refresh_connection()
+            return False
+
+        if result.returncode != 0:
+            logger.warning(
+                "emacsclient (org-roam-db-sync) exited %s: %s",
+                result.returncode,
+                result.stderr.strip() or result.stdout.strip(),
+            )
+            self.refresh_connection()
+            return False
+
+        self.refresh_connection()
+        logger.info("org-roam database synced")
+        return True

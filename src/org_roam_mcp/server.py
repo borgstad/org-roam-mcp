@@ -151,7 +151,11 @@ async def handle_list_tools() -> List[types.Tool]:
         ),
         types.Tool(
             name="create_node",
-            description="Create a new org-roam node",
+            description=(
+                "Create a new org-roam node. The configured tag filter "
+                "(default 'memento') is always added to the new node so it "
+                "remains visible to this MCP."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -164,7 +168,10 @@ async def handle_list_tools() -> List[types.Tool]:
                     "tags": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Tags for the new node",
+                        "description": (
+                            "Additional tags for the new node. The server's "
+                            "configured tag filter is auto-injected."
+                        ),
                         "default": [],
                     },
                 },
@@ -354,12 +361,17 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[types.T
                 )
             ]
 
+        # Auto-inject the configured filter tag so the new node remains
+        # visible to this MCP after creation.
+        if db.tag_filter and db.tag_filter not in tags:
+            tags = [db.tag_filter, *tags]
+
         try:
             # Create the node using file manager
             node_id = file_manager.create_node(title.strip(), content, tags)
 
-            # Refresh database connection to pick up the new node
-            db.refresh_connection()
+            # Re-index org-roam so the new node is queryable.
+            db.sync_db()
 
             return [
                 types.TextContent(
@@ -402,8 +414,8 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[types.T
 
         try:
             file_manager.update_node_content(node_to_update, new_content)
-            # Refresh database connection to pick up changes
-            db.refresh_connection()
+            # Re-index org-roam so edits are reflected in the DB.
+            db.sync_db()
             return [
                 types.TextContent(
                     type="text",
@@ -454,8 +466,8 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> List[types.T
             file_manager.add_link_to_node(
                 source_node.file, target_node_id, target_node.title or "Untitled"
             )
-            # Refresh database connection to pick up new links
-            db.refresh_connection()
+            # Re-index org-roam so the new link is recorded in the links table.
+            db.sync_db()
             return [
                 types.TextContent(
                     type="text",
@@ -526,7 +538,9 @@ async def main() -> None:
 
     # Initialize database
     try:
-        db = OrgRoamDatabase(config.db_path)
+        db = OrgRoamDatabase(config.db_path, tag_filter=config.tag_filter)
+        if config.tag_filter:
+            logger.info(f"Tag filter active: only nodes with tag '{config.tag_filter}' are exposed")
         logger.info("Database connection established")
     except Exception as e:
         logger.error(f"Database initialization error: {e}")

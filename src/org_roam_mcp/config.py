@@ -17,6 +17,7 @@ class OrgRoamConfig:
     org_roam_directory: str
     max_search_results: int = 50
     default_file_extension: str = "org"
+    tag_filter: Optional[str] = "memento"
 
     @classmethod
     def from_environment(cls) -> "OrgRoamConfig":
@@ -35,7 +36,17 @@ class OrgRoamConfig:
         # Optional settings
         max_results = int(os.environ.get("ORG_ROAM_MAX_SEARCH_RESULTS", "50"))
 
-        return cls(db_path=db_path, org_roam_directory=org_roam_dir, max_search_results=max_results)
+        # Restrict every node-returning query to nodes carrying this filetag.
+        # Empty string disables the filter; unset defaults to "memento".
+        raw_tag = os.environ.get("ORG_ROAM_TAG_FILTER", "memento")
+        tag_filter: Optional[str] = raw_tag if raw_tag else None
+
+        return cls(
+            db_path=db_path,
+            org_roam_directory=org_roam_dir,
+            max_search_results=max_results,
+            tag_filter=tag_filter,
+        )
 
     @staticmethod
     def _find_database() -> str:
